@@ -38,12 +38,9 @@ jobs:
           npx cap add android
       - name: Adicionar assistente e voz
         run: |
-          PPN=$(ls *.ppn 2>/dev/null | head -1 || true)
-          if [ -n "$PPN" ]; then cp "$PPN" app/acorda.ppn; echo "Escuta em segundo plano: ATIVADA ($PPN)"; else echo "Sem .ppn: escuta em segundo plano desativada"; fi
           cd app
           python3 - <<'PY'
           import os, urllib.request
-          W = os.path.exists("acorda.ppn")
           B = "android/app/src/main/"
           J = B + "java/com/jarvis/assistant/"
           for d in (J, B + "res/xml", B + "assets"): os.makedirs(d, exist_ok=True)
@@ -104,18 +101,25 @@ jobs:
                   <intent-filter><action android:name="android.speech.RecognitionService" /><category android:name="android.intent.category.DEFAULT" /></intent-filter>
               </service>
           '''.replace("\n          ", "\n")
-          if W:
-              perms += ["FOREGROUND_SERVICE", "FOREGROUND_SERVICE_MICROPHONE", "POST_NOTIFICATIONS", "REQUEST_IGNORE_BATTERY_OPTIMIZATIONS", "WAKE_LOCK"]
-              svc += '    <service android:name=".WakeService" android:exported="false" android:foregroundServiceType="microphone" />\n'
-              w(J + "WakeService.java", H + '''import android.app.*;
+          perms += ["FOREGROUND_SERVICE", "FOREGROUND_SERVICE_MICROPHONE", "POST_NOTIFICATIONS", "REQUEST_IGNORE_BATTERY_OPTIMIZATIONS", "WAKE_LOCK"]
+          svc += '    <service android:name=".WakeService" android:exported="false" android:foregroundServiceType="microphone" />\n'
+          w(J + "WakeService.java", H + """import android.app.*;
           import android.content.Intent;
           import android.content.pm.ServiceInfo;
           import android.net.Uri;
           import android.os.*;
           import android.util.Log;
-          import ai.picovoice.porcupine.PorcupineManager;
-          public class WakeService extends Service {
-            private PorcupineManager pm;
+          import java.text.Normalizer;
+          import org.json.JSONObject;
+          import org.vosk.Model;
+          import org.vosk.Recognizer;
+          import org.vosk.android.RecognitionListener;
+          import org.vosk.android.SpeechService;
+          import org.vosk.android.StorageService;
+          public class WakeService extends Service implements RecognitionListener {
+            private Model model;
+            private SpeechService ss;
+            private boolean fired = false;
             private final Handler h = new Handler(Looper.getMainLooper());
             @Override public IBinder onBind(Intent i) { return null; }
             @Override public int onStartCommand(Intent i, int f, int id) {
@@ -129,21 +133,41 @@ jobs:
                 .setSmallIcon(android.R.drawable.ic_btn_speak_now).setOngoing(true).build();
               if (Build.VERSION.SDK_INT >= 29) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
               else startForeground(1, n);
-              listen();
+              if (model != null) listen();
+              else StorageService.unpack(this, "model", "model", (m) -> { model = m; listen(); },
+                (e) -> { Log.e("JARVIS", "modelo: " + e); stopSelf(); });
               return START_STICKY;
             }
             private void listen() {
-              if (pm != null) return;
-              String k = getSharedPreferences("jv", 0).getString("ak", "");
-              if (k.isEmpty()) { stopSelf(); return; }
+              if (ss != null || model == null) return;
               try {
-                pm = new PorcupineManager.Builder().setAccessKey(k).setKeywordPath("acorda.ppn")
-                  .setModelPath("porcupine_params_pt.pv").setSensitivity(0.7f)
-                  .build(getApplicationContext(), idx -> h.post(this::onWake));
-                pm.start();
-              } catch (Exception e) { Log.e("JARVIS", "Porcupine: " + e); pm = null; stopSelf(); }
+                fired = false;
+                ss = new SpeechService(new Recognizer(model, 16000.0f), 16000.0f);
+                ss.startListening(this);
+              } catch (Exception e) { Log.e("JARVIS", "vosk: " + e); ss = null; stopSelf(); }
             }
-            private void quiet() { try { if (pm != null) { pm.stop(); pm.delete(); } } catch (Exception e) {} pm = null; }
+            private void quiet() { try { if (ss != null) { ss.stop(); ss.shutdown(); } } catch (Exception e) {} ss = null; }
+            private static String norm(String s) {
+              return Normalizer.normalize(s.toLowerCase(), Normalizer.Form.NFD).replaceAll("[^a-z ]", "").replaceAll(" +", " ").trim();
+            }
+            private boolean match(String text) {
+              String p = norm(getSharedPreferences("jv", 0).getString("ph", "acorda nene"));
+              String t = norm(text);
+              if (t.isEmpty() || p.isEmpty()) return false;
+              for (String pw : p.split(" ")) {
+                String k = pw.substring(0, Math.min(4, pw.length()));
+                boolean ok = false;
+                for (String w : t.split(" ")) if (w.startsWith(k)) { ok = true; break; }
+                if (!ok) return false;
+              }
+              return true;
+            }
+            private void check(String t) { if (fired || !match(t)) return; fired = true; h.post(this::onWake); }
+            @Override public void onPartialResult(String s) { try { check(new JSONObject(s).optString("partial")); } catch (Exception e) {} }
+            @Override public void onResult(String s) { try { check(new JSONObject(s).optString("text")); } catch (Exception e) {} }
+            @Override public void onFinalResult(String s) { try { check(new JSONObject(s).optString("text")); } catch (Exception e) {} }
+            @Override public void onError(Exception e) { Log.e("JARVIS", "vosk erro: " + e); }
+            @Override public void onTimeout() {}
             private void onWake() {
               quiet();
               try {
@@ -158,10 +182,14 @@ jobs:
               } catch (Exception e) { Log.e("JARVIS", "abrir: " + e); }
               h.postDelayed(this::listen, 20000);
             }
-            @Override public void onDestroy() { h.removeCallbacksAndMessages(null); quiet(); super.onDestroy(); }
+            @Override public void onDestroy() {
+              h.removeCallbacksAndMessages(null); quiet();
+              if (model != null) { model.close(); model = null; }
+              super.onDestroy();
+            }
           }
-          '''.replace("\n          ", "\n"))
-              w(J + "JarvisPlugin.java", H + '''import android.Manifest;
+          """)
+          w(J + "JarvisPlugin.java", H + """import android.Manifest;
           import android.content.Context;
           import android.content.Intent;
           import android.content.pm.PackageManager;
@@ -176,8 +204,8 @@ jobs:
           import com.getcapacitor.annotation.CapacitorPlugin;
           @CapacitorPlugin(name = "Jarvis")
           public class JarvisPlugin extends Plugin {
-            @PluginMethod public void setKey(PluginCall c) {
-              getContext().getSharedPreferences("jv", 0).edit().putString("ak", c.getString("key", "")).apply();
+            @PluginMethod public void setPhrase(PluginCall c) {
+              getContext().getSharedPreferences("jv", 0).edit().putString("ph", c.getString("phrase", "acorda nene")).apply();
               c.resolve();
             }
             @PluginMethod public void start(PluginCall c) {
@@ -200,20 +228,30 @@ jobs:
               c.resolve();
             }
           }
-          '''.replace("\n          ", "\n"))
-              w(J + "MainActivity.java", H + '''import android.os.Bundle;
+          """)
+          w(J + "MainActivity.java", H + """import android.os.Bundle;
           import com.getcapacitor.BridgeActivity;
           public class MainActivity extends BridgeActivity {
             @Override public void onCreate(Bundle b) { registerPlugin(JarvisPlugin.class); super.onCreate(b); }
           }
-          '''.replace("\n          ", "\n"))
-              import shutil
-              shutil.copy("acorda.ppn", B + "assets/acorda.ppn")
-              urllib.request.urlretrieve("https://raw.githubusercontent.com/Picovoice/porcupine/master/lib/common/porcupine_params_pt.pv", B + "assets/porcupine_params_pt.pv")
-              g = "android/app/build.gradle"
-              t = open(g, encoding="utf-8").read()
-              assert "dependencies {" in t
-              open(g, "w", encoding="utf-8").write(t.replace("dependencies {", "dependencies {\n    implementation 'ai.picovoice:porcupine-android:4.0.2'", 1))
+          """)
+          import shutil, zipfile, uuid
+          URLS = ["https://alphacephei.com/vosk/models/vosk-model-small-pt-0.3.zip", "https://huggingface.co/rhasspy/vosk-models/resolve/main/pt/vosk-model-small-pt-0.3.zip"]
+          ok = False
+          for u in URLS:
+              try:
+                  req = urllib.request.Request(u, headers={"User-Agent": "Mozilla/5.0"})
+                  open("model.zip", "wb").write(urllib.request.urlopen(req, timeout=300).read())
+                  zipfile.ZipFile("model.zip").testzip(); ok = True; break
+              except Exception as e: print("falhou", u, e)
+          if not ok: raise SystemExit("ERRO: nao consegui baixar o modelo de voz Vosk")
+          zipfile.ZipFile("model.zip").extractall("mtmp")
+          shutil.move("mtmp/" + os.listdir("mtmp")[0], B + "assets/model")
+          open(B + "assets/model/uuid", "w").write(str(uuid.uuid4()))
+          g = "android/app/build.gradle"
+          t = open(g, encoding="utf-8").read()
+          assert "dependencies {" in t
+          open(g, "w", encoding="utf-8").write(t.replace("dependencies {", "dependencies {\n    implementation 'net.java.dev.jna:jna:5.18.1@aar'\n    implementation 'com.alphacephei:vosk-android:0.3.75@aar'", 1))
           m = B + "AndroidManifest.xml"
           s = open(m, encoding="utf-8").read()
           pl = "".join('    <uses-permission android:name="android.permission.%s" />\n' % p for p in perms)
@@ -230,7 +268,7 @@ jobs:
           s = s.replace("</activity>", filt, 1)
           s = s.replace("</application>", svc + "</application>", 1)
           open(m, "w", encoding="utf-8").write(s)
-          print("patch ok, wake =", W)
+          print("patch ok")
           PY
           npx cap sync android
       - name: Compilar APK
