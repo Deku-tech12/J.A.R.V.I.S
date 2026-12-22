@@ -120,22 +120,26 @@ jobs:
             private Model model;
             private SpeechService ss;
             private boolean fired = false;
+            private String last = "";
             private final Handler h = new Handler(Looper.getMainLooper());
             @Override public IBinder onBind(Intent i) { return null; }
-            @Override public int onStartCommand(Intent i, int f, int id) {
+            private Notification build(String text) {
               Notification.Builder b;
               if (Build.VERSION.SDK_INT >= 26) {
                 NotificationChannel c = new NotificationChannel("jv", "J.A.R.V.I.S", NotificationManager.IMPORTANCE_LOW);
                 ((NotificationManager) getSystemService(NOTIFICATION_SERVICE)).createNotificationChannel(c);
                 b = new Notification.Builder(this, "jv");
               } else b = new Notification.Builder(this);
-              Notification n = b.setContentTitle("J.A.R.V.I.S escutando").setContentText("Diga a frase de ativacao")
+              return b.setContentTitle("J.A.R.V.I.S escutando").setContentText(text)
                 .setSmallIcon(android.R.drawable.ic_btn_speak_now).setOngoing(true).build();
+            }
+            @Override public int onStartCommand(Intent i, int f, int id) {
+              Notification n = build("Carregando modelo de voz...");
               if (Build.VERSION.SDK_INT >= 29) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
               else startForeground(1, n);
               if (model != null) listen();
               else StorageService.unpack(this, "model", "model", (m) -> { model = m; listen(); },
-                (e) -> { Log.e("JARVIS", "modelo: " + e); stopSelf(); });
+                (e) -> { Log.e("JARVIS", "modelo: " + e); ((NotificationManager) getSystemService(NOTIFICATION_SERVICE)).notify(1, build("Erro ao carregar o modelo de voz")); });
               return START_STICKY;
             }
             private void listen() {
@@ -144,25 +148,45 @@ jobs:
                 fired = false;
                 ss = new SpeechService(new Recognizer(model, 16000.0f), 16000.0f);
                 ss.startListening(this);
-              } catch (Exception e) { Log.e("JARVIS", "vosk: " + e); ss = null; stopSelf(); }
+                ((NotificationManager) getSystemService(NOTIFICATION_SERVICE)).notify(1, build("Pronto. Diga a frase de ativacao"));
+              } catch (Exception e) {
+                Log.e("JARVIS", "vosk: " + e); ss = null;
+                ((NotificationManager) getSystemService(NOTIFICATION_SERVICE)).notify(1, build("Erro no microfone: " + e.getMessage()));
+              }
             }
             private void quiet() { try { if (ss != null) { ss.stop(); ss.shutdown(); } } catch (Exception e) {} ss = null; }
             private static String norm(String s) {
               return Normalizer.normalize(s.toLowerCase(), Normalizer.Form.NFD).replaceAll("[^a-z ]", "").replaceAll(" +", " ").trim();
             }
-            private boolean match(String text) {
-              String p = norm(getSharedPreferences("jv", 0).getString("ph", "acorda nene"));
-              String t = norm(text);
-              if (t.isEmpty() || p.isEmpty()) return false;
-              for (String pw : p.split(" ")) {
-                String k = pw.substring(0, Math.min(4, pw.length()));
-                boolean ok = false;
-                for (String w : t.split(" ")) if (w.startsWith(k)) { ok = true; break; }
-                if (!ok) return false;
-              }
-              return true;
+            private static int dist(String a, String b) {
+              int[][] d = new int[a.length() + 1][b.length() + 1];
+              for (int i = 0; i <= a.length(); i++) d[i][0] = i;
+              for (int j = 0; j <= b.length(); j++) d[0][j] = j;
+              for (int i = 1; i <= a.length(); i++)
+                for (int j = 1; j <= b.length(); j++)
+                  d[i][j] = Math.min(Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1), d[i - 1][j - 1] + (a.charAt(i - 1) == b.charAt(j - 1) ? 0 : 1));
+              return d[a.length()][b.length()];
             }
-            private void check(String t) { if (fired || !match(t)) return; fired = true; h.post(this::onWake); }
+            private boolean match(String text) {
+              String p = norm(getSharedPreferences("jv", 0).getString("ph", "acorda nene")).replace(" ", "");
+              String t = norm(text).replace(" ", "");
+              if (p.isEmpty() || t.length() < p.length() - 1) return false;
+              if (t.contains(p)) return true;
+              int tol = Math.max(1, p.length() / 5);
+              for (int len = p.length() - 1; len <= p.length() + 1; len++)
+                for (int i = 0; i + len <= t.length(); i++)
+                  if (dist(p, t.substring(i, i + len)) <= tol) return true;
+              return false;
+            }
+            private void check(String t) {
+              if (t == null || t.isEmpty()) return;
+              if (!t.equals(last)) {
+                last = t;
+                ((NotificationManager) getSystemService(NOTIFICATION_SERVICE)).notify(1, build("Ouvi: " + t));
+              }
+              if (fired || !match(t)) return;
+              fired = true; h.post(this::onWake);
+            }
             @Override public void onPartialResult(String s) { try { check(new JSONObject(s).optString("partial")); } catch (Exception e) {} }
             @Override public void onResult(String s) { try { check(new JSONObject(s).optString("text")); } catch (Exception e) {} }
             @Override public void onFinalResult(String s) { try { check(new JSONObject(s).optString("text")); } catch (Exception e) {} }
